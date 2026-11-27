@@ -1,0 +1,17 @@
+# Extra ROS <-> Gazebo bridges used ONLY for collecting training data
+# (started by data_collection.launch.py, on top of the course's own bridge).
+# NOT allowed in time trials / competition: the controller may only use
+# /camera/image_raw, /clock, /cmd_vel and /score_tracker.
+
+# Teleport service (set any model's pose)
+- service_name: "/world/fast_world/set_pose"
+  ros_type_name: "ros_gz_interfaces/srv/SetEntityPose"
+  gz_req_type_name: "gz.msgs.Pose"
+  gz_rep_type_name: "gz.msgs.Boolean"
+
+# Robot ground-truth pose (from the PosePublisher plugin in my_robot_pkg)
+- ros_topic_name: "/robot/pose"
+  gz_topic_name: "/model/my_robot/pose"
+  ros_type_name: "geometry_msgs/msg/PoseStamped"
+  gz_type_name: "gz.msgs.Pose"
+  direction: GZ_TO_ROS
