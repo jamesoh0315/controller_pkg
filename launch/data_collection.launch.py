@@ -10,7 +10,7 @@ On top of the course's my_robot.launch.py (which is NOT modified) this:
   * with random_clues:=true (default), replaces the clue download with a
     local random generator. The course server always returns the same 8
     clues, so the stock sim shows the same boards on every launch. Random
-    values use the same format (A-Z, 0-9, spaces, max 12 chars) and are
+    values use the same format (A-Z, 0-9, spaces; max 11 chars, see MAX_LEN) and are
     written to world/clues.csv as usual, which the collectors read as labels.
 """
 import csv
@@ -27,7 +27,10 @@ from launch_ros.actions import Node
 
 CLUE_TYPES = ['SIZE', 'VICTIM', 'CRIME', 'TIME',
               'PLACE', 'MOTIVE', 'WEAPON', 'BANDIT']
-MAX_LEN = 12
+# The rules allow 12 characters, but the sim's board only fits 11 at its
+# font size (a 12th needs 635 px of the 600 px banner and is cut off), so
+# a 12-character clue can never score. Test clues stay readable.
+MAX_LEN = 11
 
 
 def random_word(n):
