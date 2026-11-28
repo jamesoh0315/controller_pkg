@@ -4,6 +4,10 @@ ENPH 353 Fizz Detective: our robot controller package. Right now it holds the
 **clue board reader** (with the trained CNN) and the **data collection tools**
 used to train it. The driving controller still needs to be added.
 
+**Drone:** an experimental flying robot that reads all 8 boards is described
+in [DRONE.md](DRONE.md). Its model is in `my_robot_pkg`, and its code is in
+`controller_pkg/drone/`.
+
 ## Setup
 
 This package goes in the competition workspace next to the course repos:

@@ -11,7 +11,10 @@ setup(
             ['resource/' + package_name]),
         ('share/' + package_name, ['package.xml']),
         ('share/' + package_name + '/launch',
-            ['launch/data_collection.launch.py']),
+            ['launch/data_collection.launch.py',
+             'launch/drone_sim.launch.py',
+             'launch/drone_competition.launch.py',
+             'launch/drone_controller.launch.py']),
         ('share/' + package_name + '/config',
             ['config/data_collection_bridge.yaml']),
         ('share/' + package_name + '/models',
@@ -37,6 +40,12 @@ setup(
             'controller_pkg.data_collection.auto_collector:main',
             'collect_rounds = '
             'controller_pkg.data_collection.collect_rounds:main',
+            # drone
+            'wall_flyer = controller_pkg.drone.wall_flyer:main',
+            'drone_eyes = controller_pkg.drone.drone_eyes:main',
+            'flight_test = controller_pkg.drone.flight_test:main',
+            'vision_study = controller_pkg.drone.vision_study:main',
+            'snipe_study = controller_pkg.drone.snipe_study:main',
         ],
     },
 )
