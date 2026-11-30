@@ -4,9 +4,10 @@ ENPH 353 Fizz Detective (experimental): a quadcopter that flies along the arena 
 reads all 8 clue boards with three cameras, using `controller_pkg`'s clue
 reader and trained CNN.
 
-In testing it read 8/8 boards (52 points) in repeated runs with random clues,
-and 7/8 (46 points, the most possible) with the course's real clues: one of
-them, `FAME N GLORY`, is 12 characters and the sim's board cuts off the end.
+2026-11-29, course clues, Gazebo on the NVIDIA card: 4 of 4 runs scored 46
+points in 123-138 s of sim time, with no ground contact in the 3 where the true
+path was logged. 46 is the most the reader can get with these clues:
+`FAME N GLORY` is 12 characters and the sim's board cuts off most of the last.
 
 ## Where things live
 
@@ -32,6 +33,15 @@ ros2 launch controller_pkg drone_controller.launch.py team:=NAME password:=PASS 
   `drone_eyes` starts the score-tracker timer, submits each confirmed clue
   once, and stops the timer when the route ends.
 
+On a laptop with both Intel and NVIDIA graphics, Gazebo may use the Intel one
+(about 0.5x real time here, near the 0.5 limit). To use the NVIDIA card (about
+0.9-1.0x), start terminal 1 with this in front. Leave it off without an NVIDIA
+card, or Gazebo may not open:
+
+```bash
+__NV_PRIME_RENDER_OFFLOAD=1 __GLX_VENDOR_LIBRARY_NAME=nvidia ros2 launch controller_pkg drone_competition.launch.py
+```
+
 ## How it works
 
 | Part | File | What it does |
@@ -50,6 +60,17 @@ Cameras: **main** (right, 20°, 1920×1440) for far boards; **along-wall**
 - Published: `/world/fast_world/wrench/persistent`, `/world/fast_world/wrench/clear`
   (force control), `/score_tracker`
 - Service (once at startup): `/world/fast_world/entity/system/add`, which loads ApplyLinkWrench
+
+### Flying past the trees, in the wind
+- **Trees are ignored**: nothing dodges them. Their collision shapes are only
+  about 5 cm tall, though the visible trees are 0.5 m. Near trees the distance
+  from the wall is set by hand (`wall` and `zones` in `MISSION`). Between the
+  oaks at (-3, -2) and (-2.8, -2.5) it still brushes visible branches.
+- **Wind**: what the IMU feels beyond the applied force is treated as wind and
+  cancelled. Gains were chosen with a model of the wind in `fast_empty.sdf`.
+- A look or the north-wall leg ends early once its clue is read.
+- After the last board it stays at 2.2 m (no descent) and the timer stops. It
+  drifts while hovering and drops when stopped with Ctrl+C.
 
 ## Testing (not for competition)
 

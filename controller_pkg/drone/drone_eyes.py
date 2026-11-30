@@ -83,6 +83,7 @@ class DroneEyes(Node):
         self.pub = self.create_publisher(String, '/drone/clues', 10)
         self.score = self.create_publisher(String, '/score_tracker', 10)
         self.started = False
+        self.start_waits = self.linked = 0
         self.create_timer(1.0, self.start_timer)    # wait 1 s (notes 3.4.3)
         threading.Thread(target=self.reader_loop, daemon=True).start()
 
@@ -93,9 +94,22 @@ class DroneEyes(Node):
         self.get_logger().info(f'/score_tracker <- {msg}')
 
     def start_timer(self):
-        if self.submit and not self.started:
-            self.send(0, 'NA')                   # registers + starts timer
-            self.started = True
+        if not self.submit or self.started:
+            return
+        # a message sent before the score tracker is connected is lost:
+        # wait until it has been connected for a second (at most 10 s)
+        self.start_waits += 1
+        if self.score.get_subscription_count() == 0:
+            self.linked = 0
+            if self.start_waits < 10:
+                return
+            self.get_logger().error('no score tracker connected')
+        else:
+            self.linked += 1
+            if self.linked < 2:
+                return
+        self.send(0, 'NA')                       # registers + starts timer
+        self.started = True
 
     def stop_timer(self):
         if self.submit and self.started and not self.stopped:

@@ -18,9 +18,9 @@ How it flies (force control only, as the rules require for flying robots):
 Route (MISSION): see the list below - west wall north, part of the north
 wall (stops before the mountain), back, down the west wall, the whole south
 wall, up the east wall, then a climb to look at the mountain-top board.
-A leg ends at a wall across the direction of travel (a wide flat surface -
-narrow things like trees/boards are side-stepped instead) or after a set
-distance, measured from the walls at both ends of the leg.
+A leg ends at a wall across the direction of travel (a wide flat surface;
+trees are ignored, see wall/zones in MISSION) or after a set distance,
+measured from the walls at both ends of the leg.
 
 Sensors used: /drone/imu, /drone/depth_{front,left,back,right} (a 360 deg
 depth ring standing in for a lidar), /drone/down, /drone/camera/image_raw.
@@ -72,36 +72,43 @@ G = 9.8          # world gravity in fast_empty.sdf
 #       `hold` s so the cameras can read, rotate back. With aim=(m from the
 #       wall the leg faces, m from the left wall) it keeps camera `cam`
 #       (deg, -90 = right) pointed at that spot from the measured walls.
-# board: skip the step if drone_eyes has already confirmed that clue
+# wall: distance from the left wall on this leg (default wall_dist)
+# hold_front: distance to hold from the wall the leg faces during a look
+# zones: ((until this far from the wall the leg faces, wall distance), ...)
+#       by distance flown from where the leg starts
+# board: skip (or end) the step once drone_eyes has confirmed that clue
 MISSION = [
-    # start box (SW corner), facing north: board 1 is ahead-left, between us
-    # and the west wall, 0.19 m from it and 4.39 m from the north wall -
-    # aim the along-wall camera (cam=-25) at it before setting off
-    dict(name='look at board 1 (start)', look=+58, aim=(4.39, 0.19),
-         cam=-25, hold=3.0, board=1),
     dict(name='west wall north', dir=+1, until='wall', turn=-90),
     # board 4 faces the north wall from 1.9 m out, behind a big oak trunk
     # (-0.92, 0.92) as seen from straight in front: go ~0.5 m past it
     # (mountain starts at x ~0.4) and point the main camera back at it
-    dict(name='north wall east', dir=+1, until='dist', dist=5.25, turn=0),
+    # (turns back as soon as clue 4 is read - the along-wall camera often
+    # gets it long before that)
+    dict(name='north wall east', dir=+1, until='dist', dist=5.25, turn=0,
+         board=4),
     dict(name='look at board 4', look=-16, hold=2.0, board=4),
     dict(name='north wall back', dir=-1, until='wall', turn=+90),
-    dict(name='west wall south', dir=-1, until='wall', turn=+90),
+    # fir trees in a row 1 m from this wall: fly a bit closer to the wall
+    dict(name='west wall south', dir=-1, until='wall', turn=+90, wall=0.36),
     # board 1 faces south right beside the west wall: from the SW corner,
     # aim the wide close-up camera (right side, cam=-90) at it. aim = where
     # the board is: (m from the wall the leg faces, m from the left wall)
     dict(name='look at board 1', look=+33, aim=(0.19, 1.11), cam=-90,
-         hold=3.0, board=1),                  # second chance, if needed
+         hold=3.0, board=1, wall=0.45, hold_front=0.45),
     # board 5 faces the south wall 1.0 (+-0.2) m out, 5.17 m from the west
     # wall: stop beside it so the close-up camera gets a good look
+    # trees along the south wall: hug it past the fir (-5, -2), thread
+    # between the oaks (-3, -2) and (-2.8, -2.5), hug it past (0, -2)
     dict(name='south wall east (to board 5)', dir=-1, until='fwall',
-         fwall=4.95, turn=0),
+         fwall=4.95, turn=0, zones=((1.8, 0.33), (4.2, 0.48),
+                                             (99, 0.38))),
     dict(name='look at board 5', look=0, aim=(5.17, 1.0), cam=-90, hold=2.0,
          board=5),
     dict(name='south wall east (to the lake)', dir=-1, until='fwall',
-         fwall=6.45, turn=0),
+         fwall=6.45, turn=0, wall=0.38),
     # board 6 faces west across the lake: rise, point the main camera at it
-    dict(name='look at board 6', look=-81, hold=2.5, alt=0.9, board=6),
+    dict(name='look at board 6', look=-81, hold=2.5, alt=0.9, board=6,
+         wall=0.38),
     dict(name='south wall east', dir=-1, until='wall', turn=+90),
     dict(name='east wall north', dir=-1, until='wall', turn=0),
     dict(name='east wall back', dir=+1, until='dist', dist=0.9, turn=0),
@@ -221,9 +228,12 @@ class WallFlyer(Node):
         self.R = np.eye(3)
         self.w = np.zeros(3)            # body angular rate
         self.v = np.zeros(3)            # world velocity estimate
+        self.wind = np.zeros(2)         # sideways push we don't command, m/s^2
         self.t_imu = None
         self.h = None                   # height above ground
         self.h_prev = None
+        self.h_seen = None              # time of the last height reading
+        self.t_bump = None              # since when a bump below is ignored
         self.scan = None
         self.ring = {}
 
@@ -234,6 +244,8 @@ class WallFlyer(Node):
         self.leg = -1
         self.leg_heading = None         # compass heading of the current leg
         self.d_wall_est = None          # last wall distance (hidden walls)
+        self.s_zone = 0.0               # front-wall distance at leg start
+        self.look_ref = None            # front-wall distance held in a look
         self.t_vcorr = 0.0              # last time the ring corrected v
         self.t_wall = 0.0
         self.s_leg = 0.0                # distance flown on this leg
@@ -308,6 +320,12 @@ class WallFlyer(Node):
         if self.t_imu is not None and 0 < t - self.t_imu < 0.1:
             a_world = self.R @ a_body - np.array([0, 0, G])
             self.v += a_world * (t - self.t_imu)
+            # what the IMU feels beyond the force we apply is the wind
+            dt = t - self.t_imu
+            if self.applied[2] > 1.0:            # (flying, not cleared)
+                extra = a_world[:2] - self.applied[:2] / MASS
+                self.wind += (1 - math.exp(-dt / 0.25)) * (
+                    np.clip(extra, -4, 4) - self.wind)
         self.t_imu = t
 
     @staticmethod
@@ -327,6 +345,22 @@ class WallFlyer(Node):
         tilt = math.acos(max(-1.0, min(1.0, self.R[2, 2])))
         h = r * math.cos(tilt)
         t = self.now()
+        # a tree below is not the ground: for up to 1.2 s carry the height on
+        # with our own vertical speed instead of climbing over it
+        if self.h_seen is not None and self.state in (
+                'FOLLOW', 'TURN', 'LOOK', 'LOOK_HOLD', 'LOOK_BACK'):
+            dt = t - self.h_seen
+            if 0 < dt < 0.2 and h < self.h + self.v[2] * dt - 0.06 and \
+                    self.h < 0.6:
+                if self.t_bump is None:
+                    self.t_bump = t
+                if t - self.t_bump < 1.2:
+                    self.h += self.v[2] * dt
+                    self.h_seen, self.h_prev = t, None
+                    return
+            else:
+                self.t_bump = None
+        self.h_seen = t
         if self.h is not None and abs(h - self.h) > 0.3:
             self.h_jumps = getattr(self, 'h_jumps', 0) + 1
             if self.h_jumps < 4:          # one-frame glitch: ignore it
@@ -371,7 +405,15 @@ class WallFlyer(Node):
                 wall_ang = math.atan(a)
         front = end_info(r, ang, 0.0)
         back = end_info(r, ang, math.pi)
-        cur = dict(t=t, dL=dL, wall_ang=wall_ang, front=front, back=back)
+        # distance to the wall being followed (left of the leg heading,
+        # whichever way the drone is turned); trees are not walls
+        dw = math.inf
+        if self.leg_heading is not None:
+            yaw = math.atan2(self.R[1, 0], self.R[0, 0])
+            dw = wall_line(ang, r, wrap(self.leg_heading + math.pi / 2 -
+                                        yaw))[0]
+        cur = dict(t=t, dL=dL, wall_ang=wall_ang, front=front, back=back,
+                   dw=dw, head=self.leg_heading)
 
         # correct the IMU-integrated velocity with range rates (body frame)
         # above the 0.5 m walls the ring only sees far things (trees, the
@@ -394,11 +436,16 @@ class WallFlyer(Node):
                 if meas_f:
                     vb[0] += 0.35 * (float(np.mean(meas_f)) - vb[0])
                     self.t_vcorr = t
-                dl = dL - self.scan['dL']
-                if math.isfinite(dl) and abs(dl) < 0.08:
-                    vb[1] += 0.35 * (-dl / dt - vb[1])
-                    self.t_vcorr = t
                 self.v[:2] = vb[0] * fwd + vb[1] * left
+                # sideways: only from the wall being followed, not from the
+                # nearest thing beside us (that can be a tree)
+                dl = dw - self.scan['dw'] \
+                    if self.scan['head'] == self.leg_heading else math.inf
+                if math.isfinite(dl) and abs(dl) < 0.08:
+                    a = self.leg_heading + math.pi / 2
+                    n = np.array([math.cos(a), math.sin(a)])
+                    self.v[:2] += 0.35 * (-dl / dt - n @ self.v[:2]) * n
+                    self.t_vcorr = t
         self.scan = cur
 
     # ============================================================ control
@@ -459,8 +506,13 @@ class WallFlyer(Node):
             self.yaw_ref = wrap(self.leg_heading + trim)
             until = leg['until']
             done = (wall_ahead < self.wall_dist + 0.2 if until == 'wall' else
-                    self.d_front >= leg['fwall'] if until == 'fwall' else
+                    (self.d_front >= leg['fwall'] or     # (or flown too far)
+                     (direction and self.s_leg + self.s_zone >=
+                      leg['fwall'] + 0.4 and 'zones' in leg))
+                    if until == 'fwall' else
                     self.s_leg >= leg['dist'])
+            if leg.get('board') in self.confirmed_ids:    # read: no need to
+                done = True                               # go further
             if done:
                 if leg['turn']:
                     self.leg_heading = wrap(self.leg_heading +
@@ -483,6 +535,10 @@ class WallFlyer(Node):
             to_left = self.d_wall_est - leg['aim'][1]
             world = self.leg_heading + math.atan2(to_left, to_front)
             self.yaw_ref = wrap(world - math.radians(leg.get('cam', -90)))
+        if self.state in ('LOOK', 'LOOK_HOLD') and \
+                leg.get('board') in self.confirmed_ids:   # read: move on
+            self.yaw_ref = self.leg_heading
+            self.set_state('LOOK_BACK', t)
         if self.state == 'LOOK':
             self.h_ref = self.ramp(self.h_ref, leg.get('alt', self.alt), dt)
             if abs(wrap(self.yaw_ref - yaw)) < math.radians(5) and \
@@ -504,7 +560,10 @@ class WallFlyer(Node):
             k = min(1.0, (t - self.t_state) / 4.0)
             self.h_ref = self.alt + k * (leg['climb'] - self.alt)
             if t - self.t_state > 4.0 + leg['hold']:
-                self.set_state('DESCEND', t)
+                if self.leg + 1 >= len(MISSION):
+                    self.next_leg(t)      # route done: stay up here
+                else:
+                    self.set_state('DESCEND', t)
         elif self.state == 'DESCEND':
             k = min(1.0, (t - self.t_state) / 4.0)
             self.h_ref = leg['climb'] + k * (self.alt - leg['climb'])
@@ -522,15 +581,12 @@ class WallFlyer(Node):
 
         # ------------------------------------------------ desired accel
         follow = self.state == 'FOLLOW'
-        blocked = follow and near < 0.65 and wall_ahead > near + 0.1
         v_ref = 0.0
         if follow:
             v_ref = self.speed
             if leg['until'] == 'wall':               # slow down for the wall
                 v_ref *= min(1.0, max(0.15, (wall_ahead - self.wall_dist -
                                              0.15) / 0.8))
-            if blocked:                              # tree/board in the way
-                v_ref *= 0.4
         # The wall is always LEFT OF THE LEG HEADING (a fixed compass
         # direction), whichever way the drone is turned (looks, turns). So
         # measure it in that direction and push along it - the drone keeps
@@ -554,7 +610,12 @@ class WallFlyer(Node):
         else:
             self.d_wall_est = None
         d_wall = self.d_wall_est if self.d_wall_est is not None else math.inf
-        target = self.wall_dist + (0.4 if blocked else 0.0)
+        # trees are ignored; hard-coded wall distances where one is close
+        target = leg.get('wall', self.wall_dist)
+        for until, dist in leg.get('zones', ()):
+            if self.s_leg + self.s_zone < until:
+                target = dist
+                break
         wall_ok = self.state in ('TAKEOFF', 'FOLLOW', 'TURN', 'HOVER', 'LOOK',
                                  'LOOK_HOLD', 'LOOK_BACK') and \
             math.isfinite(d_wall)
@@ -565,12 +626,18 @@ class WallFlyer(Node):
         self.integ = np.clip(self.integ, -2.5, 2.5)
         if not wall_ok:
             self.integ[1] *= 0.98
-        a_fwd = 2.5 * (direction * v_ref - v_fwd) + 0.8 * self.integ[0]
-        a_left = 5.0 * e_left - 4.5 * v_left + 1.5 * self.integ[1]
+        # gains chosen with a model of the world's wind (4.7 s gusts, 10 s
+        # swings of direction) together with the wind compensation below
+        a_fwd = 4.0 * (direction * v_ref - v_fwd) + 1.5 * self.integ[0]
+        if self.state in ('LOOK', 'LOOK_HOLD', 'LOOK_BACK') and \
+                self.look_ref is not None and self.d_front < 7:
+            a_fwd += 5.0 * max(-0.4, min(0.4, self.d_front - self.look_ref))
+        a_left = 8.0 * e_left - 6.0 * v_left + 3.0 * self.integ[1]
         if d_near < 0.32:          # anything on the wall side about to touch
             a_left -= 12.0 * (0.32 - d_near)
         a_up = 6.0 * e_up - 4.0 * self.v[2] + 1.5 * self.integ[2]
-        a_xy = a_fwd * fwd_leg + a_left * left_leg
+        a_xy = a_fwd * fwd_leg + a_left * left_leg - \
+            np.clip(self.wind, -2.0, 2.0)
         n = np.linalg.norm(a_xy)
         if n > 7.0:
             a_xy *= 7.0 / n
@@ -618,6 +685,8 @@ class WallFlyer(Node):
         self.leg += 1
         self.d_wall_est = None
         self.s_leg = 0.0
+        self.s_zone = self.d_front if getattr(self, 'd_front', 9) < 1.5 \
+            else 0.5
         self.integ[0] = 0.0
         if self.leg >= len(MISSION):
             self.set_state('HOVER', t)
@@ -632,6 +701,8 @@ class WallFlyer(Node):
             return
         if 'look' in leg:
             self.yaw_ref = wrap(self.leg_heading + math.radians(leg['look']))
+            self.look_ref = leg.get('hold_front') or (   # hold this distance
+                max(0.5, self.d_front) if self.d_front < 7 else None)
             self.set_state('LOOK', t)
             return
         self.set_state('CLIMB' if 'climb' in leg else 'FOLLOW', t)
