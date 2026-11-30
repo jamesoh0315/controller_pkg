@@ -48,7 +48,7 @@ class DroneEyes(Node):
         super().__init__('drone_eyes')
         self.show = self.declare_parameter('show', True).value
         # /score_tracker: max 8 characters each, no spaces (competition rules)
-        self.team = self.declare_parameter('team', 'TEAM').value
+        self.team = self.declare_parameter('team', 'team16').value
         self.password = self.declare_parameter('password', 'PASS').value
         self.submit = self.declare_parameter('submit', True).value
         # competition: don't read the sim's clue file for the summary

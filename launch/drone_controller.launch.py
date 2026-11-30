@@ -18,7 +18,7 @@ def generate_launch_description():
     team, pw, show = (LaunchConfiguration(k) for k in
                       ('team', 'password', 'show'))
     return LaunchDescription([
-        DeclareLaunchArgument('team', default_value='TEAM',
+        DeclareLaunchArgument('team', default_value='team16',
                               description='team ID (max 8 chars, no spaces)'),
         DeclareLaunchArgument('password', default_value='PASS',
                               description='team password (max 8 chars)'),
