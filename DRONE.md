@@ -4,9 +4,10 @@ ENPH 353 Fizz Detective (experimental): a quadcopter that flies along the arena 
 reads all 8 clue boards with three cameras, using `controller_pkg`'s clue
 reader and trained CNN.
 
-2026-11-29, course clues, Gazebo on the NVIDIA card: 4 of 4 runs scored 46
-points in 123-138 s of sim time, with no ground contact in the 3 where the true
-path was logged. 46 is the most the reader can get with these clues:
+2026-12-01, course clues, Gazebo on the NVIDIA card: 6 of 6 runs scored 46
+points and touched the tunnel (judged by the true position), with the timer
+stopping at 143-152 s of sim time. 1 of 1 run without the tunnel scored 46 at
+117 s. No ground contact (lowest 0.21 m). 46 is the most the reader can get with these clues:
 `FAME N GLORY` is 12 characters and the sim's board cuts off most of the last.
 
 ## Where things live
@@ -32,6 +33,11 @@ ros2 launch controller_pkg drone_controller.launch.py team:=NAME password:=PASS 
   Neither asks Gazebo for the drone's position or reads the sim's clue file.
   `drone_eyes` starts the score-tracker timer, submits each confirmed clue
   once, and stops the timer when the route ends.
+- The route ends by touching the tunnel (+5). Add `tunnel:=false` to terminal 2
+  to skip it and finish hovering after the last board.
+- Before starting terminal 2, check that the world has fully loaded and that
+  terminal 1 did not print `Could not download clues`: the tracker then uses
+  default clues in another order, and correct reads score almost nothing.
 
 On a laptop with both Intel and NVIDIA graphics, Gazebo may use the Intel one
 (about 0.5x real time here, near the 0.5 limit). To use the NVIDIA card (about
@@ -69,8 +75,20 @@ Cameras: **main** (right, 20°, 1920×1440) for far boards; **along-wall**
 - **Wind**: what the IMU feels beyond the applied force is treated as wind and
   cancelled. Gains were chosen with a model of the wind in `fast_empty.sdf`.
 - A look or the north-wall leg ends early once its clue is read.
-- After the last board it stays at 2.2 m (no descent) and the timer stops. It
-  drifts while hovering and drops when stopped with Ctrl+C.
+- It drifts while hovering and drops when stopped with Ctrl+C.
+
+### Last board and tunnel
+- It climbs to 2.2 m to read board 8. The climb and descent steer by the IMU
+  alone, because the depth ring sees over the walls up there. This relies on
+  the IMU having no noise: retest if noise is added.
+- It then descends, lines up using the distances to the walls, and moves north
+  at 0.28 m until it touches the bricks: either stopped close to them, or
+  turned/tilted by them. It retries once, then gives up. If the tunnel stage
+  would start after 190 s (`TUNNEL_LATEST`), it is skipped.
+- Without the tunnel it stays at 2.2 m (no descent).
+- The wind estimate is frozen while in contact.
+- Known problem: the flight program once froze for 2.2 s in the climb and the
+  drone crashed (after scoring 46). Cause unknown.
 
 ## Testing (not for competition)
 
@@ -86,5 +104,8 @@ ros2 run controller_pkg flight_test       # take off, hover, small moves, land
 
 ### Things learned the hard way
 - ApplyLinkWrench **stacks** persistent wrenches: send changes, clear every few s.
+  A clear can also drop the new force, so `check_thrust()` sends it again only
+  if the IMU feels free fall. Sending it again too soon doubles the force and
+  the drone flies away.
 - Drawing a window or running the CNN in the flight process makes it wobble and tip.
 - A Gazebo server can survive Ctrl+C. Check with `ps -eo args | grep "gz sim"` before relaunching.

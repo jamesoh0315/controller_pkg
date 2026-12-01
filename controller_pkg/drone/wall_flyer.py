@@ -67,6 +67,9 @@ G = 9.8          # world gravity in fast_empty.sdf
 # dir: +1 = fly forwards, -1 = backwards (wall stays on the left either way)
 # until 'wall': a wall across the direction of travel;  'dist': metres;
 #       'fwall': until the wall the leg faces is `fwall` m away
+# goto: {compass: m} hold these distances to walls (E/N/W/S), from the depth
+#       ring;  touch: then creep that way until something stops the drone,
+#       back off and stay at home
 # turn: degrees to rotate at the end (+ = left)
 # look: rotate by this many degrees (optionally at height `alt`), hold
 #       `hold` s so the cameras can read, rotate back. With aim=(m from the
@@ -112,8 +115,32 @@ MISSION = [
     dict(name='south wall east', dir=-1, until='wall', turn=+90),
     dict(name='east wall north', dir=-1, until='wall', turn=0),
     dict(name='east wall back', dir=+1, until='dist', dist=0.9, turn=0),
+    # before the tunnel: climb well away from the wall and the mountain - up
+    # there nothing holds the position (seen: 0.8 m of drift, onto the wall)
+    dict(name='away from the east wall', goto={'E': 1.35, 'S': 4.05},
+         board=8, tunnel=True),
     dict(name='climb for the peak board', climb=2.2, hold=8.0, board=8),
+    # tunnel bonus (+5, judge's button). The tunnel is a brick arch leaning
+    # east, its south face is at y 2.01-2.1 for x 2.9-3.4 at our height; the
+    # mountain cliff is west of x 3.1, board 7 at x 3.8. Line up at x 3.45,
+    # y 1.5 (not from the north: the tunnel and board 7 look like a wall),
+    # creep north until something stops us, back off. Lower than usual: the
+    # arch leans back and gets narrower higher up.
+    dict(name='line up with the tunnel', goto={'E': 2.4, 'S': 4.15},
+         alt=0.3, tunnel=True),
+    dict(name='touch the tunnel', goto={'E': 2.55, 'S': 4.25}, touch='N',
+         alt=0.28, home={'E': 2.3, 'S': 4.15}, tunnel=True),
 ]
+
+COMPASS = {'E': 0.0, 'N': math.pi / 2, 'W': math.pi, 'S': -math.pi / 2}
+GOTO_STATES = ('GOTO', 'TOUCH', 'TOUCH_HOLD', 'BACKOFF', 'HOVER')
+TUNNEL_LATEST = 190.0      # s of flight: later than this, skip the tunnel
+
+
+def smooth(x):
+    """0..1 ramp with a soft start and end, and its slope."""
+    x = max(0.0, min(1.0, x))
+    return x * x * (3 - 2 * x), 6 * x * (1 - x)
 
 
 def wrap(a):
@@ -219,6 +246,10 @@ class WallFlyer(Node):
         self.gt_period = 1.0              # ground-truth poll period (log)
         self.show = p('show', False).value            # live view window
 
+        # tunnel:=false = the route ends after the peak board
+        if not p('tunnel', True).value:
+            MISSION[:] = [m for m in MISSION if not m.get('tunnel')]
+
         self.out = Path.home() / 'cnn_trainer' / 'drone_flights' / \
             time.strftime('%Y%m%d_%H%M%S')
         (self.out / 'confirmed').mkdir(parents=True)
@@ -245,6 +276,12 @@ class WallFlyer(Node):
         self.leg_heading = None         # compass heading of the current leg
         self.d_wall_est = None          # last wall distance (hidden walls)
         self.s_zone = 0.0               # front-wall distance at leg start
+        self.went = False               # reached the last leg's place
+        self.retried = False
+        self.touched = False            # tunnel touched
+        self.in_contact = False         # about to touch / touching
+        self.t_unsettled = 0.0
+        self.creep = []                 # (t, opposite wall distance)
         self.look_ref = None            # front-wall distance held in a look
         self.t_vcorr = 0.0              # last time the ring corrected v
         self.t_wall = 0.0
@@ -253,7 +290,12 @@ class WallFlyer(Node):
         self.yaw_ref = None
         self.integ = np.zeros(3)        # along, left, up (m/s^2)
         self.applied = np.zeros(6)      # wrench currently applied in gz
-        self.clear_wait = 0
+        self.clear_wait = False         # cleared, not sent again yet
+        self.cleared = np.zeros(6)      # the wrench to send after a clear
+        self.before = np.zeros(6)       # the wrench that was cleared
+        self.n_lost = self.n_double = 0   # IMU samples without / with 2x thrust
+        self.t_full = 0.0               # when the whole force was last sent
+        self.resends = 0
         self.last_clear = 0.0
         self.last_ctrl = None
 
@@ -295,7 +337,8 @@ class WallFlyer(Node):
         self.logw = csv.writer(self.log)
         self.logw.writerow(['t', 'state', 'leg', 's_leg', 'h', 'dL',
                             'travel_near', 'travel_wall', 'yaw', 'v_along',
-                            'v_left', 'vz', 'gt_x', 'gt_y', 'gt_z'])
+                            'v_left', 'vz', 'gt_x', 'gt_y', 'gt_z',
+                            'd_E', 'd_S', 'near_N'])
         self.gt = (math.nan,) * 3
         if not self.competition:      # evaluation only: logged, never flown
             threading.Thread(target=self.poll_ground_truth,
@@ -324,9 +367,49 @@ class WallFlyer(Node):
             dt = t - self.t_imu
             if self.applied[2] > 1.0:            # (flying, not cleared)
                 extra = a_world[:2] - self.applied[:2] / MASS
-                self.wind += (1 - math.exp(-dt / 0.25)) * (
-                    np.clip(extra, -4, 4) - self.wind)
+                # (a push back from something we touch is not wind)
+                if not self.in_contact:
+                    self.wind += (1 - math.exp(-dt / 0.25)) * (
+                        np.clip(extra, -4, 4) - self.wind)
+            self.check_thrust(float((self.R @ a_body)[2]), t)
         self.t_imu = t
+
+    def check_thrust(self, fz, t):
+        """Clears and forces travel separately and can arrive in either order,
+        so feel with the IMU (fz = its vertical reading, m/s^2) what happened:
+        after a clear, send the force again once the old one is gone."""
+        want = (self.cleared if self.clear_wait else self.applied)[2] / MASS
+        if want < 6 or self.state == 'ABORTED':
+            self.n_lost = self.n_double = 0
+            return
+        gone = fz < 0.35 * want
+        if self.clear_wait:
+            if gone:
+                self.send(self.cleared)
+                self.t_full = t
+            elif t - self.last_clear > 0.25:     # not felt (or on the ground)
+                self.clear_wait = False
+                self.t_full = t
+                if self.h is None or self.h > 0.12:
+                    self.applied = self.before.copy()   # still pushing
+            self.n_lost = self.n_double = 0
+            return
+        # Anything else is a mix-up - but only readings from well after the
+        # last full send count (older ones still show the gap: acting on
+        # them sent the force twice, and the drone shot up)
+        late = t - self.t_full > 0.2
+        self.n_lost = self.n_lost + 1 if late and gone else 0
+        self.n_double = self.n_double + 1 if late and fz > 1.6 * want else 0
+        if self.n_lost >= 6:                     # a late clear took it away
+            self.resends += 1
+            wrench = self.applied.copy()
+            self.applied[:] = 0
+            self.send(wrench)
+            self.t_full = t
+        elif self.n_double >= 6:                 # more than we sent: start over
+            self.resends += 1
+            self.last_clear = -1.0
+            self.t_full = t
 
     @staticmethod
     def depth(m):
@@ -418,7 +501,9 @@ class WallFlyer(Node):
         # correct the IMU-integrated velocity with range rates (body frame)
         # above the 0.5 m walls the ring only sees far things (trees, the
         # mountain) - their range rates are not reliable: use the IMU alone
-        above_walls = self.h is not None and self.h > 0.42
+        # (while passing the wall tops they are plain wrong: 0.25 m/s seen)
+        above_walls = self.state in ('CLIMB', 'DESCEND') or (
+            self.h is not None and self.h > 0.42)
         if self.scan is not None and abs(self.w[2]) < 0.3 and \
                 self.use_ring_velocity and not above_walls:
             dt = t - self.scan['t']
@@ -459,7 +544,8 @@ class WallFlyer(Node):
         # nothing has corrected the horizontal speed lately (above the
         # walls, wall hidden): let the IMU-only estimate ease back to zero
         # instead of letting its drift steer the drone
-        if self.use_ring_velocity and t - self.t_vcorr > 0.5:
+        if self.use_ring_velocity and t - self.t_vcorr > 0.5 and \
+                self.state not in ('CLIMB', 'DESCEND'):
             self.v[:2] *= max(0.0, 1.0 - dt / 1.5)
         yaw = math.atan2(self.R[1, 0], self.R[0, 0])
         roll = math.atan2(self.R[2, 1], self.R[2, 2])
@@ -485,6 +571,7 @@ class WallFlyer(Node):
             self.s_leg += max(0.0, v_along) * dt
 
         # ------------------------------------------------ state machine
+        vz_ref = 0.0
         if self.state == 'INIT':
             # the arena walls run along the compass axes: every leg flies an
             # exact multiple of 90 deg (IMU heading), the wall only trims it
@@ -557,25 +644,33 @@ class WallFlyer(Node):
                     (wall_seen or t - self.t_state > 4.0):
                 self.next_leg(t)
         elif self.state == 'CLIMB':
-            k = min(1.0, (t - self.t_state) / 4.0)
+            k, dk = smooth((t - self.t_state) / 4.0)
             self.h_ref = self.alt + k * (leg['climb'] - self.alt)
-            if t - self.t_state > 4.0 + leg['hold']:
-                if self.leg + 1 >= len(MISSION):
+            vz_ref = dk / 4.0 * (leg['climb'] - self.alt)
+            if t - self.t_state > 4.0 + leg['hold'] or (
+                    k >= 1.0 and leg.get('board') in self.confirmed_ids):
+                if self.leg + 1 >= len(MISSION) or \
+                        t - self.t0 > TUNNEL_LATEST:
+                    self.leg = len(MISSION) - 1
                     self.next_leg(t)      # route done: stay up here
                 else:
                     self.set_state('DESCEND', t)
         elif self.state == 'DESCEND':
-            k = min(1.0, (t - self.t_state) / 4.0)
+            k, dk = smooth((t - self.t_state) / 5.0)
             self.h_ref = leg['climb'] + k * (self.alt - leg['climb'])
-            if k >= 1.0:
+            vz_ref = dk / 5.0 * (self.alt - leg['climb'])
+            if k >= 1.0 and abs(self.h - self.alt) < 0.08:
                 self.next_leg(t)
         if self.t0 is not None and t - self.t0 > self.max_time and \
                 self.state not in ('HOVER', 'ABORTED'):
             self.get_logger().info('time limit')
             self.set_state('HOVER', t)
 
-        # the state machine may have started a new leg: refresh
-        leg = MISSION[self.leg] if 0 <= self.leg < len(MISSION) else {}
+        # the state machine may have started a new leg: refresh (after the
+        # last leg: a goto leg keeps its place)
+        leg = MISSION[self.leg] if 0 <= self.leg < len(MISSION) else \
+            MISSION[-1] if self.state == 'HOVER' and \
+            'goto' in MISSION[-1] and self.went else {}
         direction = leg.get('dir', 0)
         near, wall_ahead, _ = sc['front'] if direction >= 0 else sc['back']
 
@@ -621,8 +716,9 @@ class WallFlyer(Node):
             math.isfinite(d_wall)
         e_left = (min(d_wall, target + 0.6) - target) if wall_ok else 0.0
         e_up = self.h_ref - self.h
-        self.integ += dt * np.array([direction * v_ref - v_fwd,
-                                     0.8 * e_left, e_up])
+        self.integ += dt * np.array([
+            direction * v_ref - v_fwd, 0.8 * e_left,
+            0.0 if self.state in ('CLIMB', 'DESCEND') else e_up])
         self.integ = np.clip(self.integ, -2.5, 2.5)
         if not wall_ok:
             self.integ[1] *= 0.98
@@ -635,9 +731,16 @@ class WallFlyer(Node):
         a_left = 8.0 * e_left - 6.0 * v_left + 3.0 * self.integ[1]
         if d_near < 0.32:          # anything on the wall side about to touch
             a_left -= 12.0 * (0.32 - d_near)
-        a_up = 6.0 * e_up - 4.0 * self.v[2] + 1.5 * self.integ[2]
+        a_up = 6.0 * e_up + 4.0 * (vz_ref - self.v[2]) + 1.5 * self.integ[2]
         a_xy = a_fwd * fwd_leg + a_left * left_leg - \
             np.clip(self.wind, -2.0, 2.0)
+        if 'goto' in leg and self.state in GOTO_STATES:
+            low = self.state in ('GOTO', 'TOUCH', 'TOUCH_HOLD')
+            self.h_ref = self.ramp(self.h_ref, leg.get('alt', self.alt)
+                                   if low else self.alt, dt, 0.1)
+            tilt = math.hypot(roll, pitch)
+            a_xy = self.goto_control(leg, yaw, t, tilt) - \
+                np.clip(self.wind, -2.0, 2.0)
         n = np.linalg.norm(a_xy)
         if n > 7.0:
             a_xy *= 7.0 / n
@@ -678,7 +781,11 @@ class WallFlyer(Node):
                 f'{self.h:.3f}', f'{dL:.3f}', f'{near:.2f}',
                 f'{wall_ahead:.2f}', f'{math.degrees(yaw):.1f}',
                 f'{v_along:.2f}', f'{v_left:.2f}', f'{self.v[2]:.2f}',
-                *(f'{x:.2f}' for x in self.gt)])
+                *(f'{x:.2f}' for x in self.gt),
+                *((f'{self.ring_in("E", yaw)[0]:.2f}',
+                   f'{self.ring_in("S", yaw)[0]:.2f}',
+                   f'{self.ring_in("N", yaw)[1]:.2f}')
+                  if self.state in GOTO_STATES else ())])
             self.log.flush()
 
     def next_leg(self, t):
@@ -699,6 +806,9 @@ class WallFlyer(Node):
                                    'already confirmed')
             self.next_leg(t)
             return
+        if 'goto' in leg:
+            self.set_state('GOTO', t)
+            return
         if 'look' in leg:
             self.yaw_ref = wrap(self.leg_heading + math.radians(leg['look']))
             self.look_ref = leg.get('hold_front') or (   # hold this distance
@@ -706,6 +816,90 @@ class WallFlyer(Node):
             self.set_state('LOOK', t)
             return
         self.set_state('CLIMB' if 'climb' in leg else 'FOLLOW', t)
+
+    def ring_in(self, compass, yaw):
+        """(wall distance, nearest range +-25 deg) in a compass direction."""
+        if self.ring_pts is None:
+            return math.inf, math.inf
+        ang, r = self.ring_pts
+        bearing = wrap(COMPASS[compass] - yaw)
+        off = np.abs(np.arctan2(np.sin(ang - bearing), np.cos(ang - bearing)))
+        s = np.isfinite(r) & (r > 0.05) & (off < math.radians(25))
+        return (wall_line(ang, r, bearing)[0],
+                float(r[s].min()) if s.any() else math.inf)
+
+    def goto_control(self, leg, yaw, t, tilt):
+        """Horizontal accel (without wind) in GOTO_STATES."""
+        touch, elapsed = leg.get('touch'), t - self.t_state
+        opposite = {'N': 'S', 'S': 'N', 'E': 'W', 'W': 'E'}.get(touch)
+        touching = self.state in ('TOUCH', 'TOUCH_HOLD')
+        v_ref, ok, d_opp = np.zeros(2), True, math.inf
+        places = leg['goto']
+        if self.state in ('BACKOFF', 'HOVER'):
+            places = leg.get('home', places)
+        for c, target in places.items():
+            u = np.array([math.cos(COMPASS[c]), math.sin(COMPASS[c])])
+            d = self.ring_in(c, yaw)[0]
+            if c == opposite:
+                d_opp = d
+                if touching:              # let go of it while touching
+                    continue
+            if math.isfinite(d):
+                v_ref += 1.2 * max(-0.15, min(0.15, d - target)) * u
+            ok = ok and abs(d - target) < 0.06
+        if not (ok and np.linalg.norm(self.v[:2]) < 0.1):
+            self.t_unsettled = t
+        settled = t - self.t_unsettled > 1.0
+        if touch is None:
+            if self.state == 'GOTO' and (settled or elapsed > 15):
+                self.next_leg(t)
+            return 5.0 * (v_ref - self.v[:2])
+        self.went = True
+        u_t = np.array([math.cos(COMPASS[touch]), math.sin(COMPASS[touch])])
+        near = self.ring_in(touch, yaw)[1]
+        self.in_contact = self.state in ('TOUCH', 'TOUCH_HOLD') and \
+            near < 0.25
+        if self.state == 'GOTO':
+            if settled:
+                self.creep = []
+                self.set_state('TOUCH', t)
+            elif elapsed > 25:
+                self.get_logger().info('tunnel spot not reached - giving up')
+                self.next_leg(t)
+        elif self.state == 'TOUCH':
+            v_ref += 0.10 * u_t
+            if math.isfinite(d_opp):
+                self.creep = [c for c in self.creep if t - c[0] < 0.8] + \
+                    [(t, d_opp)]
+            stalled = len(self.creep) > 10 and \
+                self.creep[-1][0] - self.creep[0][0] > 0.65 and \
+                max(c[1] for c in self.creep) - self.creep[0][1] < 0.015
+            # (the bricks turn or tilt us: leave before the walls are lost)
+            turned = abs(wrap(self.yaw_ref - yaw)) > math.radians(4)
+            if (near < 0.25 and stalled) or near < 0.32 and (
+                    turned or tilt > math.radians(5)):
+                self.get_logger().info(f'*** TUNNEL TOUCHED (ring {near:.2f} '
+                                       f'm, {d_opp:.2f} m from the wall)')
+                self.touched = True
+                self.set_state('TOUCH_HOLD', t)
+            elif elapsed > 14 or (math.isfinite(d_opp) and
+                                  d_opp > leg['goto'][opposite] + 0.5):
+                self.get_logger().info('no touch')
+                self.set_state('BACKOFF', t)
+        elif self.state == 'TOUCH_HOLD':
+            v_ref += 0.06 * u_t                      # lean on it gently
+            if elapsed > 0.3 or tilt > math.radians(8):
+                self.set_state('BACKOFF', t)
+        elif self.state == 'BACKOFF':
+            if elapsed < 1.2 and not d_opp < leg['home'][opposite] + 0.1:
+                v_ref -= v_ref @ u_t * u_t + 0.25 * u_t
+            if elapsed > 2.5:
+                if self.touched or self.retried:
+                    self.next_leg(t)
+                else:
+                    self.retried = True
+                    self.set_state('GOTO', t)
+        return 5.0 * (v_ref - self.v[:2])
 
     @staticmethod
     def ramp(x, target, dt, rate=0.3):
@@ -726,15 +920,21 @@ class WallFlyer(Node):
             self.release()
             self.set_state('HOVER', t)
             return
-        if self.clear_wait > 0:          # wait for the clear to land
-            self.clear_wait -= 1
+        if self.clear_wait:              # check_thrust sends it again
+            self.cleared = wrench.copy()
             return
-        if t - self.last_clear > 5.0:
+        # (the drone drops a little during a clear: not while touching)
+        wait = 20.0 if self.state in GOTO_STATES else 5.0
+        if t - self.last_clear > wait:
             self.pub_clear.publish(Entity(name=LINK, type=Entity.LINK))
+            self.cleared, self.before = wrench.copy(), self.applied.copy()
             self.applied[:] = 0
             self.last_clear = t
-            self.clear_wait = 1
+            self.clear_wait = True
             return
+        self.send(wrench)
+
+    def send(self, wrench):
         d = wrench - self.applied
         msg = EntityWrench()
         msg.entity = Entity(name=LINK, type=Entity.LINK)
@@ -743,6 +943,7 @@ class WallFlyer(Node):
             (float(x) for x in d)
         self.pub.publish(msg)
         self.applied = wrench.copy()
+        self.clear_wait = False
 
     def release(self):
         """Clear every force on the drone (it falls - but never flies off)."""
@@ -750,6 +951,7 @@ class WallFlyer(Node):
             self.pub_clear.publish(Entity(name=LINK, type=Entity.LINK))
             time.sleep(0.02)
         self.applied[:] = 0
+        self.clear_wait = False
 
     # ============================================================ boards
     def on_image(self, m):
@@ -873,6 +1075,8 @@ class WallFlyer(Node):
         t = self.now() - (self.t0 or self.now())
         lines = [f'flight time {t:.0f}s (sim), legs done: '
                  f'{min(self.leg, len(MISSION))}/{len(MISSION)}, '
+                 f'force resends: {self.resends}, '
+                 f'tunnel touched: {"YES" if self.touched else "no"}, '
                  f'frames read: {self.frames_read}']
         for cid in range(1, 9) if self.read_boards else ():
             got = self.confirmed.get(cid, '')

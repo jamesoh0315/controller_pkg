@@ -15,8 +15,8 @@ from launch_ros.parameter_descriptions import ParameterValue
 
 
 def generate_launch_description():
-    team, pw, show = (LaunchConfiguration(k) for k in
-                      ('team', 'password', 'show'))
+    team, pw, show, tunnel = (LaunchConfiguration(k) for k in
+                              ('team', 'password', 'show', 'tunnel'))
     return LaunchDescription([
         DeclareLaunchArgument('team', default_value='team16',
                               description='team ID (max 8 chars, no spaces)'),
@@ -24,11 +24,15 @@ def generate_launch_description():
                               description='team password (max 8 chars)'),
         DeclareLaunchArgument('show', default_value='true',
                               description='show the drone view window'),
+        DeclareLaunchArgument('tunnel', default_value='true',
+                              description='touch the tunnel at the end'),
         Node(package='controller_pkg', executable='drone_eyes', output='screen',
              parameters=[{'competition': True,
                           'team': ParameterValue(team, value_type=str),
                           'password': ParameterValue(pw, value_type=str),
                           'show': ParameterValue(show, value_type=bool)}]),
         Node(package='controller_pkg', executable='wall_flyer', output='screen',
-             parameters=[{'competition': True}]),
+             parameters=[{'competition': True,
+                          'tunnel': ParameterValue(tunnel,
+                                                   value_type=bool)}]),
     ])
