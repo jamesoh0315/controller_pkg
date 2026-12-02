@@ -125,7 +125,7 @@ class DroneEyes(Node):
     def on_status(self, m):
         self.status = json.loads(m.data)
         # route finished (or aborted): stop the score-tracker timer now
-        if self.status.get('state') in ('HOVER', 'ABORTED'):
+        if self.status.get('state') in ('HOVER', 'ABORTED', 'LANDED'):
             self.stop_timer()
 
     def on_depth(self, m, d, yaw):

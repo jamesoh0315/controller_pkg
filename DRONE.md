@@ -4,10 +4,11 @@ ENPH 353 Fizz Detective (experimental): a quadcopter that flies along the arena 
 reads all 8 clue boards with three cameras, using `controller_pkg`'s clue
 reader and trained CNN.
 
-2026-11-29, course clues, Gazebo on the NVIDIA card: 4 of 4 runs scored 46
-points in 123-138 s of sim time, with no ground contact in the 3 where the true
-path was logged. 46 is the most the reader can get with these clues:
-`FAME N GLORY` is 12 characters and the sim's board cuts off most of the last.
+2026-12-01 (late), 11-character clues, Gazebo on the NVIDIA card, with IMU
+noise: 6 of 6 runs read all 8 clues (52 points), all reached the tunnel (5
+touches detected, the 6th touched without being detected), no crashes, timer
+stopping at 148-178 s of sim time, Gazebo real-time factor 0.95-0.97 overall
+(lowest 5 s: 0.92+).
 
 ## Where things live
 
@@ -32,6 +33,15 @@ ros2 launch controller_pkg drone_controller.launch.py team:=NAME password:=PASS 
   Neither asks Gazebo for the drone's position or reads the sim's clue file.
   `drone_eyes` starts the score-tracker timer, submits each confirmed clue
   once, and stops the timer when the route ends.
+- The route ends by touching the tunnel (+5). Options for terminal 2:
+  - `tunnel:=false`: skip it and finish hovering after the last board.
+  - `tunnel_end:=drop` (default): after the touch, stop the timer and switch
+    all forces off - the drone drops beside (or onto) the tunnel.
+    `tunnel_end:=hover`: back off and hover until Ctrl+C instead.
+  - `imu_noise:=1.0` (default): uniform IMU noise (see below); 0 = none.
+- Before starting terminal 2, check that the world has fully loaded and that
+  terminal 1 did not print `Could not download clues`: the tracker then uses
+  default clues in another order, and correct reads score almost nothing.
 
 On a laptop with both Intel and NVIDIA graphics, Gazebo may use the Intel one
 (about 0.5x real time here, near the 0.5 limit). To use the NVIDIA card (about
@@ -69,8 +79,40 @@ Cameras: **main** (right, 20°, 1920×1440) for far boards; **along-wall**
 - **Wind**: what the IMU feels beyond the applied force is treated as wind and
   cancelled. Gains were chosen with a model of the wind in `fast_empty.sdf`.
 - A look or the north-wall leg ends early once its clue is read.
-- After the last board it stays at 2.2 m (no descent) and the timer stops. It
-  drifts while hovering and drops when stopped with Ctrl+C.
+- It drifts while hovering and drops when stopped with Ctrl+C.
+
+### Take-off
+- After take-off it hovers by the wall (`STEADY`, at most 4 s) before setting
+  off. Height control is PD only: the hover thrust is fed forward exactly
+  (`MASS`, `G`), and an integral wound up during take-off (the height reads 0
+  until ~5 cm up), held the drone 8-10 cm high so the depth ring saw over the
+  0.5 m walls, lost the wall and drifted into it.
+
+### Last board and tunnel
+- It climbs to 2.2 m to read board 8. The climb and descent steer by the IMU
+  alone, because the depth ring sees over the walls up there.
+- The tunnel is a brick tube running east-west against the north wall (x
+  2.75-3.66, y 2.01-2.59); its east end leans back like a ramp. From the
+  climb spot the drone turns to face east, goes north to the north wall, then
+  flies west along it (0.35 m from it) into the tube's east end.
+- In that leg the height sensor's readings of the tube's roof are ignored
+  (height carried on with the IMU) - following the roof up flew the drone
+  over the tunnel and the mountain - and the speed comes from the IMU alone.
+- Touch: the brick ahead within 0.26 m, or stopped/tilted (>7 deg)/turned
+  (>6 deg) by it. Then the timer stops and the forces go off (`tunnel_end`).
+  The tracker's "Tunnel Reached" button is pressed by the judge.
+- Without the tunnel it stays at 2.2 m (no descent). If the tunnel stage
+  would start after 190 s (`TUNNEL_LATEST`), it is skipped.
+- Known gaps: sometimes it stops ~5 cm short or touches without detecting
+  it; about 1 run in 3 has one 15-25 cm dip after a force clear.
+
+### IMU noise
+- The TA asked for a little uniform noise on the IMU: every reading gets
+  independent uniform noise (+-0.1 m/s^2, +-0.01 rad/s, +-0.01 rad on each
+  orientation axis), added in `wall_flyer` because Gazebo's IMU only has
+  Gaussian noise and none on the orientation. No filter: the drone's inertia
+  and the integrations smooth it (a complementary filter tried first was
+  linked to early crashes).
 
 ## Testing (not for competition)
 
@@ -85,6 +127,19 @@ ros2 run controller_pkg flight_test       # take off, hover, small moves, land
 (static drone, gravity off: `static_test:=true`).
 
 ### Things learned the hard way
-- ApplyLinkWrench **stacks** persistent wrenches: send changes, clear every few s.
+- ApplyLinkWrench **stacks** persistent wrenches: send changes, clear every 5 s.
+  The stack slows Gazebo a lot (~1000 entries halve its speed; clearing every
+  20 s near the tunnel dropped it to ~0.45), so clear every 5 s everywhere.
+  A clear can also drop the new force, so `check_thrust()` sends it again only
+  if the IMU feels free fall. Sending it again too soon doubles the force and
+  the drone flies away.
 - Drawing a window or running the CNN in the flight process makes it wobble and tip.
 - A Gazebo server can survive Ctrl+C. Check with `ps -eo args | grep "gz sim"` before relaunching.
+- The drone's sensors and forces go through six bridges (`launch_common.py`),
+  one per group, so the big camera images can't hold up the IMU, the depth
+  images or the forces (forces arrived ~0.1 s late through a single bridge).
+- The score tracker window takes keyboard focus when it opens, and its buttons
+  have one-key shortcuts: C (collision -5), R (respawn -2), O (off track -2),
+  T (tunnel +5). Don't type while it opens.
+- A wall leg also ends when pressed into the corner (wall ahead lost, something
+  within 0.3 m) - otherwise the drone pinned itself there.

@@ -8,25 +8,33 @@ from launch.substitutions import Command
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 
-# drone sensor topics (gz -> ROS) and the force-control topics (ROS -> gz)
-BRIDGE = [
-    # reading cameras
-    '/drone/camera/image_raw@sensor_msgs/msg/Image[gz.msgs.Image',
-    '/drone/camera2/image_raw@sensor_msgs/msg/Image[gz.msgs.Image',
-    '/drone/camera3/image_raw@sensor_msgs/msg/Image[gz.msgs.Image',
-    # flight sensors (flying model only)
-    '/drone/imu@sensor_msgs/msg/Imu[gz.msgs.IMU',
-    '/drone/down@sensor_msgs/msg/Image[gz.msgs.Image',
-    '/drone/depth_front@sensor_msgs/msg/Image[gz.msgs.Image',
-    '/drone/depth_left@sensor_msgs/msg/Image[gz.msgs.Image',
-    '/drone/depth_back@sensor_msgs/msg/Image[gz.msgs.Image',
-    '/drone/depth_right@sensor_msgs/msg/Image[gz.msgs.Image',
-    # force control (ApplyLinkWrench, added to the world by wall_flyer)
-    '/world/fast_world/wrench/persistent@ros_gz_interfaces/msg/EntityWrench'
-    ']gz.msgs.EntityWrench',
-    '/world/fast_world/wrench/clear@ros_gz_interfaces/msg/Entity'
-    ']gz.msgs.Entity',
-]
+# drone sensor topics (gz -> ROS) and the force-control topics (ROS -> gz).
+# One bridge process per group: a bridge handles its topics one after the
+# other, and the big camera images held up the IMU, the depth images and
+# the forces when they shared one (forces ~0.1 s late, frozen heights).
+BRIDGES = {
+    'drone_cam_bridge': [
+        '/drone/camera/image_raw@sensor_msgs/msg/Image[gz.msgs.Image'],
+    'drone_cam2_bridge': [
+        '/drone/camera2/image_raw@sensor_msgs/msg/Image[gz.msgs.Image'],
+    'drone_cam3_bridge': [
+        '/drone/camera3/image_raw@sensor_msgs/msg/Image[gz.msgs.Image'],
+    'drone_imu_bridge': [
+        '/drone/imu@sensor_msgs/msg/Imu[gz.msgs.IMU'],
+    'drone_depth_bridge': [
+        '/drone/down@sensor_msgs/msg/Image[gz.msgs.Image',
+        '/drone/depth_front@sensor_msgs/msg/Image[gz.msgs.Image',
+        '/drone/depth_left@sensor_msgs/msg/Image[gz.msgs.Image',
+        '/drone/depth_back@sensor_msgs/msg/Image[gz.msgs.Image',
+        '/drone/depth_right@sensor_msgs/msg/Image[gz.msgs.Image'],
+    # force control (ApplyLinkWrench, added to the world by wall_flyer):
+    # wrenches and clears in one bridge, so they keep their order
+    'drone_force_bridge': [
+        '/world/fast_world/wrench/persistent@ros_gz_interfaces/msg/'
+        'EntityWrench]gz.msgs.EntityWrench',
+        '/world/fast_world/wrench/clear@ros_gz_interfaces/msg/Entity'
+        ']gz.msgs.Entity'],
+}
 
 
 def drone_actions(xacro_args, x, y, z, yaw, ground_robot, spawn_delay=9.0):
@@ -58,6 +66,6 @@ def drone_actions(xacro_args, x, y, z, yaw, ground_robot, spawn_delay=9.0):
             package='ros_gz_sim', executable='create', output='screen',
             arguments=['-topic', '/drone/robot_description', '-name', 'drone',
                        '-x', x, '-y', y, '-z', z, '-Y', yaw])]),
-        Node(package='ros_gz_bridge', executable='parameter_bridge',
-             name='drone_bridge', output='screen', arguments=BRIDGE),
-    ]
+    ] + [Node(package='ros_gz_bridge', executable='parameter_bridge',
+              name=name, output='screen', arguments=topics)
+         for name, topics in BRIDGES.items()]
