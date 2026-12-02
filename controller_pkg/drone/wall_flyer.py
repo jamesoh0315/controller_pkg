@@ -91,8 +91,10 @@ MISSION = [
          board=4),
     dict(name='look at board 4', look=-16, hold=2.0, board=4),
     dict(name='north wall back', dir=-1, until='wall', turn=+90),
-    # fir trees in a row 1 m from this wall: fly a bit closer to the wall
-    dict(name='west wall south', dir=-1, until='wall', turn=+90, wall=0.36),
+    # fir trees in a row 1 m from this wall (their collision shapes are
+    # tiny: the drone passes through the visible branches). 0.36 m left
+    # only ~0.2 m to the wall and the drone clipped it in several runs
+    dict(name='west wall south', dir=-1, until='wall', turn=+90, wall=0.45),
     # board 1 faces south right beside the west wall: from the SW corner,
     # aim the wide close-up camera (right side, cam=-90) at it. aim = where
     # the board is: (m from the wall the leg faces, m from the left wall)
@@ -120,21 +122,40 @@ MISSION = [
     dict(name='away from the east wall', goto={'E': 1.35, 'S': 4.05},
          board=8, tunnel=True),
     dict(name='climb for the peak board', climb=2.2, hold=8.0, board=8),
-    # tunnel bonus (+5, judge's button). The tunnel is a brick arch leaning
-    # east, its south face is at y 2.01-2.1 for x 2.9-3.4 at our height; the
-    # mountain cliff is west of x 3.1, board 7 at x 3.8. Line up at x 3.45,
-    # y 1.5 (not from the north: the tunnel and board 7 look like a wall),
-    # creep north until something stops us, back off. Lower than usual: the
-    # arch leans back and gets narrower higher up.
-    dict(name='line up with the tunnel', goto={'E': 2.4, 'S': 4.15},
-         alt=0.3, tunnel=True),
-    dict(name='touch the tunnel', goto={'E': 2.55, 'S': 4.25}, touch='N',
-         alt=0.28, home={'E': 2.3, 'S': 4.15}, tunnel=True),
+    # tunnel bonus (+5, judge's button). The tunnel is a brick tube running
+    # east-west against the north wall (x 2.75-3.66, y 2.01-2.59); its east
+    # end leans back like a ramp. From the climb spot (about 1.4 m from the
+    # east and the north wall): turn to face east (north wall on the left),
+    # go north to the wall, then west along it at the usual height until
+    # the tube's east end stops or tips the drone - far from the mountain
+    # cliff. Board 7 (y 2.01) passes ~0.15 m to the south; Baby Yoda (10 cm)
+    # walks below.
+    dict(name='turn to face east', goto={'E': 1.35, 'S': 4.05},
+         heading=0, tunnel=True),
+    dict(name='north to the north wall', goto={'N': 0.45, 'E': 1.35},
+         tunnel=True),
+    dict(name='north wall west into the tunnel', dir=-1, until='touch',
+         dist=3.0, turn=0, wall=0.35, imu_only=True, tunnel=True),
+    dict(name='away from the tunnel', dir=+1, until='dist', dist=0.5,
+         turn=0, wall=0.35, imu_only=True, tunnel=True),
 ]
 
 COMPASS = {'E': 0.0, 'N': math.pi / 2, 'W': math.pi, 'S': -math.pi / 2}
 GOTO_STATES = ('GOTO', 'TOUCH', 'TOUCH_HOLD', 'BACKOFF', 'HOVER')
 TUNNEL_LATEST = 190.0      # s of flight: later than this, skip the tunnel
+
+
+# Uniform noise added to every IMU reading (+- these, independent per axis).
+# Done here because Gazebo's IMU only offers Gaussian noise, and has none at
+# all for the orientation. The imu_noise parameter scales all three.
+NOISE_ACC = 0.1            # m/s^2
+NOISE_GYRO = 0.01          # rad/s
+NOISE_ANGLE = 0.01         # rad (0.6 deg): roll, pitch and heading
+
+
+def small_rot(e):
+    """Rotation matrix for a rotation vector (exact, any size)."""
+    return cv2.Rodrigues(np.asarray(e, dtype=float))[0]
 
 
 def smooth(x):
@@ -246,9 +267,21 @@ class WallFlyer(Node):
         self.gt_period = 1.0              # ground-truth poll period (log)
         self.show = p('show', False).value            # live view window
 
+        # after touching the tunnel: 'drop' = stop the timer and switch
+        # off at once (the drone drops beside the tunnel - the run is over);
+        # 'hover' = back off and hover until Ctrl+C
+        self.tunnel_end = p('tunnel_end', 'drop').value
+
         # tunnel:=false = the route ends after the peak board
         if not p('tunnel', True).value:
             MISSION[:] = [m for m in MISSION if not m.get('tunnel')]
+
+        self.imu_noise = p('imu_noise', 1.0).value    # 0 = none
+        self.rng = np.random.default_rng()
+
+        self.stalls = {'ring': 0, 'height': 0, 'imu': 0}  # (logging only)
+        self.stall_max = {'ring': 0.0, 'height': 0.0, 'imu': 0.0}
+        self.stale_now = {}
 
         self.out = Path.home() / 'cnn_trainer' / 'drone_flights' / \
             time.strftime('%Y%m%d_%H%M%S')
@@ -355,11 +388,14 @@ class WallFlyer(Node):
     def on_imu(self, m):
         t = m.header.stamp.sec + m.header.stamp.nanosec * 1e-9
         self.q = m.orientation
-        self.R = rot(m.orientation)
+        n_acc, n_gyro, n_angle = (
+            self.imu_noise * level * self.rng.uniform(-1, 1, 3)
+            for level in (NOISE_ACC, NOISE_GYRO, NOISE_ANGLE))
+        self.R = rot(m.orientation) @ small_rot(n_angle)
         self.w = np.array([m.angular_velocity.x, m.angular_velocity.y,
-                           m.angular_velocity.z])
+                           m.angular_velocity.z]) + n_gyro
         a_body = np.array([m.linear_acceleration.x, m.linear_acceleration.y,
-                           m.linear_acceleration.z])
+                           m.linear_acceleration.z]) + n_acc
         if self.t_imu is not None and 0 < t - self.t_imu < 0.1:
             a_world = self.R @ a_body - np.array([0, 0, G])
             self.v += a_world * (t - self.t_imu)
@@ -428,6 +464,17 @@ class WallFlyer(Node):
         tilt = math.acos(max(-1.0, min(1.0, self.R[2, 2])))
         h = r * math.cos(tilt)
         t = self.now()
+        # into the tunnel: its roof under us is not the ground - ignore
+        # anything closer than our own height estimate, however long the
+        # gap since the last reading (following the roof up flew the drone
+        # over the tunnel and the mountain)
+        if self.h is not None and h < self.h - 0.06 and \
+                self.state == 'FOLLOW' and self.leg_flag('imu_only') and \
+                MISSION[self.leg].get('until') == 'touch':
+            if self.h_seen is not None:
+                self.h += self.v[2] * min(0.2, max(0.0, t - self.h_seen))
+            self.h_seen, self.h_prev = t, None
+            return
         # a tree below is not the ground: for up to 1.2 s carry the height on
         # with our own vertical speed instead of climbing over it
         if self.h_seen is not None and self.state in (
@@ -437,7 +484,11 @@ class WallFlyer(Node):
                     self.h < 0.6:
                 if self.t_bump is None:
                     self.t_bump = t
-                if t - self.t_bump < 1.2:
+                # (into the tunnel: never - its roof under us is not the
+                # ground; following it up flew the drone over the tunnel
+                # and the mountain without touching anything)
+                if t - self.t_bump < 1.2 or self.leg_flag('imu_only') and \
+                        MISSION[self.leg].get('until') == 'touch':
                     self.h += self.v[2] * dt
                     self.h_seen, self.h_prev = t, None
                     return
@@ -502,7 +553,8 @@ class WallFlyer(Node):
         # above the 0.5 m walls the ring only sees far things (trees, the
         # mountain) - their range rates are not reliable: use the IMU alone
         # (while passing the wall tops they are plain wrong: 0.25 m/s seen)
-        above_walls = self.state in ('CLIMB', 'DESCEND') or (
+        above_walls = self.leg_flag('imu_only') or \
+            self.state in ('CLIMB', 'DESCEND') or (
             self.h is not None and self.h > 0.42)
         if self.scan is not None and abs(self.w[2]) < 0.3 and \
                 self.use_ring_velocity and not above_walls:
@@ -545,8 +597,18 @@ class WallFlyer(Node):
         # walls, wall hidden): let the IMU-only estimate ease back to zero
         # instead of letting its drift steer the drone
         if self.use_ring_velocity and t - self.t_vcorr > 0.5 and \
-                self.state not in ('CLIMB', 'DESCEND'):
+                self.state not in ('CLIMB', 'DESCEND') and \
+                not self.leg_flag('imu_only'):
             self.v[:2] *= max(0.0, 1.0 - dt / 1.5)
+        # (logging only) how old is each sensor's latest data?
+        ages = {'ring': t - self.scan['t'],
+                'height': t - self.h_seen if self.h_seen else 0.0,
+                'imu': t - self.t_imu if self.t_imu else 0.0}
+        for k, age in ages.items():
+            if age > 0.15 and not self.stale_now.get(k):
+                self.stalls[k] += 1
+            self.stale_now[k] = age > 0.15
+            self.stall_max[k] = max(self.stall_max[k], age)
         yaw = math.atan2(self.R[1, 0], self.R[0, 0])
         roll = math.atan2(self.R[2, 1], self.R[2, 2])
         pitch = -math.asin(max(-1.0, min(1.0, self.R[2, 0])))
@@ -582,22 +644,67 @@ class WallFlyer(Node):
             k = min(1.0, (t - self.t_state) / 2.0)
             self.h_ref = self.h_start + k * (self.alt - self.h_start)
             if k >= 1.0 and abs(self.h - self.alt) < 0.06:
+                self.t_unsteady = t
+                self.integ[2] = 0.0
+                self.set_state('STEADY', t)
+        elif self.state == 'STEADY':
+            # hover in place by the wall before setting off: height on
+            # target and (nearly) still for 1 s, at most 4 s (leaving while
+            # still rising sometimes swung the drone into the west wall)
+            self.h_ref = self.alt
+            if abs(self.h - self.alt) > 0.03 or \
+                    np.linalg.norm(self.v[:2]) > 0.05 or abs(self.v[2]) > 0.05:
+                self.t_unsteady = t
+            if t - self.t_unsteady > 1.0 or t - self.t_state > 4.0:
                 self.next_leg(t)
         elif self.state == 'FOLLOW':
             self.h_ref = self.alt
             trim = 0.0                              # stay parallel
             if wa is not None and abs(wa) < math.radians(20) and \
-                    t - self.t_state > 1.5:         # corner is behind us
+                    t - self.t_state > 1.5 and \
+                    leg['until'] != 'touch':        # corner is behind us
                 trim = max(-math.radians(5), min(math.radians(5), wrap(
                     yaw + 0.5 * wa - self.leg_heading)))
             self.yaw_ref = wrap(self.leg_heading + trim)
             until = leg['until']
-            done = (wall_ahead < self.wall_dist + 0.2 if until == 'wall' else
+            # (or pressed into the corner: then the wall line ahead is lost -
+            # 'inf' - and the leg never ended; trees seen ahead don't count,
+            # the real wall is still measured behind them)
+            done = (wall_ahead < self.wall_dist + 0.2 or
+                    (near < 0.3 and not math.isfinite(wall_ahead))
+                    if until == 'wall' else
                     (self.d_front >= leg['fwall'] or     # (or flown too far)
                      (direction and self.s_leg + self.s_zone >=
                       leg['fwall'] + 0.4 and 'zones' in leg))
                     if until == 'fwall' else
                     self.s_leg >= leg['dist'])
+            if until == 'touch':
+                # The tube's east end leans back: contact tips the drone up
+                # it (seen 19-20 deg) and can lift the ring over the tunnel,
+                # so close range, a stop, a tilt or a turn all count (in
+                # flight the tilt stays ~2 deg)
+                self.in_contact = near < 0.25
+                self.creep = [c for c in self.creep if t - c[0] < 0.8] + \
+                    [(t, self.s_leg)]
+                stalled = len(self.creep) > 10 and \
+                    self.creep[-1][0] - self.creep[0][0] > 0.65 and \
+                    self.creep[-1][1] - self.creep[0][1] < 0.015
+                tilt = math.hypot(roll, pitch)
+                if near < 0.26 or near < 0.33 and stalled or near < 0.6 and (
+                        tilt > math.radians(7) or
+                        abs(wrap(self.leg_heading - yaw)) > math.radians(6)):
+                    self.get_logger().info(f'*** TUNNEL TOUCHED (ahead '
+                                           f'{near:.2f} m, tilt '
+                                           f'{math.degrees(tilt):.0f})')
+                    self.touched = True
+                    self.in_contact = False
+                    if self.tunnel_end == 'drop':
+                        self.release()       # the timer stops on LANDED
+                        self.set_state('LANDED', t)
+                        return
+                elif done:
+                    self.get_logger().info('no touch')
+                done = done or self.touched
             if leg.get('board') in self.confirmed_ids:    # read: no need to
                 done = True                               # go further
             if done:
@@ -662,7 +769,7 @@ class WallFlyer(Node):
             if k >= 1.0 and abs(self.h - self.alt) < 0.08:
                 self.next_leg(t)
         if self.t0 is not None and t - self.t0 > self.max_time and \
-                self.state not in ('HOVER', 'ABORTED'):
+                self.state not in ('HOVER', 'ABORTED', 'LANDED'):
             self.get_logger().info('time limit')
             self.set_state('HOVER', t)
 
@@ -682,6 +789,8 @@ class WallFlyer(Node):
             if leg['until'] == 'wall':               # slow down for the wall
                 v_ref *= min(1.0, max(0.15, (wall_ahead - self.wall_dist -
                                              0.15) / 0.8))
+            elif leg['until'] == 'touch' and near < 0.8:
+                v_ref = 0.12                         # creep up to it
         # The wall is always LEFT OF THE LEG HEADING (a fixed compass
         # direction), whichever way the drone is turned (looks, turns). So
         # measure it in that direction and push along it - the drone keeps
@@ -711,14 +820,18 @@ class WallFlyer(Node):
             if self.s_leg + self.s_zone < until:
                 target = dist
                 break
-        wall_ok = self.state in ('TAKEOFF', 'FOLLOW', 'TURN', 'HOVER', 'LOOK',
+        wall_ok = self.state in ('TAKEOFF', 'STEADY', 'FOLLOW', 'TURN',
+                                 'HOVER', 'LOOK',
                                  'LOOK_HOLD', 'LOOK_BACK') and \
             math.isfinite(d_wall)
         e_left = (min(d_wall, target + 0.6) - target) if wall_ok else 0.0
         e_up = self.h_ref - self.h
         self.integ += dt * np.array([
             direction * v_ref - v_fwd, 0.8 * e_left,
-            0.0 if self.state in ('CLIMB', 'DESCEND') else e_up])
+            # (not during take-off: the height reads 0 until ~5 cm up while
+            # the target already rises, and the wound-up integral then held
+            # the drone ~8-10 cm high - its ring saw over the 0.5 m walls)
+            0.0 if self.state in ('CLIMB', 'DESCEND', 'TAKEOFF') else e_up])
         self.integ = np.clip(self.integ, -2.5, 2.5)
         if not wall_ok:
             self.integ[1] *= 0.98
@@ -731,7 +844,10 @@ class WallFlyer(Node):
         a_left = 8.0 * e_left - 6.0 * v_left + 3.0 * self.integ[1]
         if d_near < 0.32:          # anything on the wall side about to touch
             a_left -= 12.0 * (0.32 - d_near)
-        a_up = 6.0 * e_up + 4.0 * (vz_ref - self.v[2]) + 1.5 * self.integ[2]
+        # PD only: the hover thrust is fed forward exactly (MASS, G) and the
+        # wind is horizontal, so there is no steady vertical error to
+        # integrate away - an integral only wound up (take-off: ~8-10 cm high)
+        a_up = 6.0 * e_up + 4.0 * (vz_ref - self.v[2])
         a_xy = a_fwd * fwd_leg + a_left * left_leg - \
             np.clip(self.wind, -2.0, 2.0)
         if 'goto' in leg and self.state in GOTO_STATES:
@@ -753,18 +869,19 @@ class WallFlyer(Node):
             -0.6 * pitch - 0.12 * self.w[1],
             0.4 * wrap(self.yaw_ref - yaw) - 0.15 * self.w[2]])
         if max(abs(roll), abs(pitch)) > math.radians(35) and \
-                self.state != 'ABORTED':
+                self.state not in ('ABORTED', 'LANDED'):
             self.get_logger().error(
                 f'tilted {math.degrees(roll):.0f}/{math.degrees(pitch):.0f} '
                 'deg - cutting all forces')
             self.release()
             self.set_state('ABORTED', t)
-        if self.state == 'ABORTED':
+        if self.state in ('ABORTED', 'LANDED'):
             if int(t * 2) != int((t - dt) * 2):      # keep reporting it
                 self.pub_status.publish(String(data=json.dumps(dict(
                     t=round(t - self.t0, 1) if self.t0 else 0.0,
                     state=self.state, leg=self.leg + 1, legs=len(MISSION),
-                    leg_name='aborted', h=round(self.h, 2), wall=None,
+                    leg_name=self.state.lower(), h=round(self.h, 2),
+                    wall=None,
                     s_leg=0.0))))
             return
         self.apply(np.concatenate([F, self.R @ tau_body]), t)
@@ -788,7 +905,14 @@ class WallFlyer(Node):
                   if self.state in GOTO_STATES else ())])
             self.log.flush()
 
+    def leg_flag(self, key):
+        """Flag of the current leg (False when there is none)."""
+        return 0 <= self.leg < len(MISSION) and \
+            bool(MISSION[self.leg].get(key, False))
+
     def next_leg(self, t):
+        if self.leg_flag('quiet'):
+            self.last_clear = t              # next clear 5 s in, well up
         self.leg += 1
         self.d_wall_est = None
         self.s_leg = 0.0
@@ -806,7 +930,12 @@ class WallFlyer(Node):
                                    'already confirmed')
             self.next_leg(t)
             return
+        if 'heading' in leg:                 # face this way from now on
+            self.leg_heading = math.radians(leg['heading'])
+            self.yaw_ref = self.leg_heading
         if 'goto' in leg:
+            if leg.get('quiet'):
+                self.last_clear = -1e9       # clear now, then none in it
             self.set_state('GOTO', t)
             return
         if 'look' in leg:
@@ -851,7 +980,12 @@ class WallFlyer(Node):
             self.t_unsettled = t
         settled = t - self.t_unsettled > 1.0
         if touch is None:
-            if self.state == 'GOTO' and (settled or elapsed > 15):
+            # a turning step only needs the turn: done once facing the
+            # new way (holding still too took the full 15 s with noise)
+            turned = 'heading' in leg and elapsed > 1.5 and \
+                abs(wrap(self.leg_heading - yaw)) < math.radians(4) and \
+                abs(self.w[2]) < 0.2
+            if self.state == 'GOTO' and (settled or turned or elapsed > 15):
                 self.next_leg(t)
             return 5.0 * (v_ref - self.v[:2])
         self.went = True
@@ -924,7 +1058,11 @@ class WallFlyer(Node):
             self.cleared = wrench.copy()
             return
         # (the drone drops a little during a clear: not while touching)
-        wait = 20.0 if self.state in GOTO_STATES else 5.0
+        # every 5 s everywhere: each wrench sent stacks up in Gazebo, and
+        # 20 s of them slowed it to ~0.45 near the tunnel ('quiet' steps:
+        # cleared as they start, then not until they end)
+        wait = 30.0 if self.state == 'GOTO' and self.leg_flag('quiet') \
+            else 5.0
         if t - self.last_clear > wait:
             self.pub_clear.publish(Entity(name=LINK, type=Entity.LINK))
             self.cleared, self.before = wrench.copy(), self.applied.copy()
@@ -1075,7 +1213,10 @@ class WallFlyer(Node):
         t = self.now() - (self.t0 or self.now())
         lines = [f'flight time {t:.0f}s (sim), legs done: '
                  f'{min(self.leg, len(MISSION))}/{len(MISSION)}, '
-                 f'force resends: {self.resends}, '
+                 f'force resends: {self.resends}, stalls >0.15 s: '
+                 + ', '.join(f'{k} {self.stalls[k]}x (max '
+                             f'{self.stall_max[k]:.2f} s)' for k in self.stalls)
+                 + ', '
                  f'tunnel touched: {"YES" if self.touched else "no"}, '
                  f'frames read: {self.frames_read}']
         for cid in range(1, 9) if self.read_boards else ():
@@ -1112,7 +1253,8 @@ def main():
             ex.spin_once(timeout_sec=0.05)
             if node.show:
                 node.render()
-            if not done and node.state in ('HOVER', 'ABORTED') and \
+            if not done and node.state in ('HOVER', 'ABORTED', 'LANDED') \
+                    and \
                     node.now() - node.t_state > 3:
                 node.finish()
                 done = True

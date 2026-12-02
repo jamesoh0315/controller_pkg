@@ -15,8 +15,9 @@ from launch_ros.parameter_descriptions import ParameterValue
 
 
 def generate_launch_description():
-    team, pw, show, tunnel = (LaunchConfiguration(k) for k in
-                              ('team', 'password', 'show', 'tunnel'))
+    team, pw, show, tunnel, tunnel_end, imu_noise = (
+        LaunchConfiguration(k) for k in
+        ('team', 'password', 'show', 'tunnel', 'tunnel_end', 'imu_noise'))
     return LaunchDescription([
         DeclareLaunchArgument('team', default_value='team16',
                               description='team ID (max 8 chars, no spaces)'),
@@ -26,6 +27,11 @@ def generate_launch_description():
                               description='show the drone view window'),
         DeclareLaunchArgument('tunnel', default_value='true',
                               description='touch the tunnel at the end'),
+        DeclareLaunchArgument('imu_noise', default_value='1.0',
+                              description='scale of the uniform IMU noise'),
+        DeclareLaunchArgument('tunnel_end', default_value='drop',
+                              description='after the tunnel touch: drop '
+                              '(stop the timer, forces off) or hover'),
         Node(package='controller_pkg', executable='drone_eyes', output='screen',
              parameters=[{'competition': True,
                           'team': ParameterValue(team, value_type=str),
@@ -34,5 +40,9 @@ def generate_launch_description():
         Node(package='controller_pkg', executable='wall_flyer', output='screen',
              parameters=[{'competition': True,
                           'tunnel': ParameterValue(tunnel,
-                                                   value_type=bool)}]),
+                                                   value_type=bool),
+                          'tunnel_end': ParameterValue(tunnel_end,
+                                                       value_type=str),
+                          'imu_noise': ParameterValue(imu_noise,
+                                                      value_type=float)}]),
     ])
