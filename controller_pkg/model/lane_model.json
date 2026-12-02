@@ -1,0 +1,41 @@
+{
+  "classes": [
+    "left",
+    "straight",
+    "right"
+  ],
+  "img_w": 128,
+  "img_h": 64,
+  "crop_top": 216,
+  "lin_speed": 1.0,
+  "ang_speed": 1.0,
+  "ang_threshold": 0.1,
+  "flip": true,
+  "n_train": 3501,
+  "n_val": 1034,
+  "val_recall": {
+    "left": 0.772,
+    "straight": 0.6,
+    "right": 0.782
+  },
+  "confusion": [
+    [
+      186,
+      49,
+      6
+    ],
+    [
+      87,
+      277,
+      98
+    ],
+    [
+      20,
+      52,
+      259
+    ]
+  ],
+  "runs": [
+    "run_20261201_203146"
+  ]
+}

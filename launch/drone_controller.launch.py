@@ -1,12 +1,4 @@
-"""COMPETITION controller (terminal 2): drone_eyes + wall_flyer.
 
-    ros2 launch controller_pkg drone_controller.launch.py team:=NAME password:=PASS
-
-Both run with competition:=true: no ground-truth pose, no reading of the
-sim's clue file - only the drone's own sensors. drone_eyes starts the
-score-tracker timer, submits each confirmed clue once and stops the timer
-when wall_flyer reports the route is done. show:=false hides the view.
-"""
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
 from launch.substitutions import LaunchConfiguration

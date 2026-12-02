@@ -14,7 +14,9 @@ setup(
             ['launch/data_collection.launch.py',
              'launch/drone_sim.launch.py',
              'launch/drone_competition.launch.py',
-             'launch/drone_controller.launch.py']),
+             'launch/drone_controller.launch.py',
+             'launch/ground_controller.launch.py',
+             'launch/drone_join.launch.py']),
         ('share/' + package_name + '/config',
             ['config/data_collection_bridge.yaml']),
         ('share/' + package_name + '/models',
@@ -40,6 +42,12 @@ setup(
             'controller_pkg.data_collection.auto_collector:main',
             'collect_rounds = '
             'controller_pkg.data_collection.collect_rounds:main',
+            # lane following (imitation learning)
+            'recorder = controller_pkg.recorder:main',
+            'drive = controller_pkg.drive:main',
+            # competition: timer + clue submission, ground clue reading
+            'score_keeper = controller_pkg.score_keeper:main',
+            'ground_eyes = controller_pkg.ground_eyes:main',
             # drone
             'wall_flyer = controller_pkg.drone.wall_flyer:main',
             'drone_eyes = controller_pkg.drone.drone_eyes:main',

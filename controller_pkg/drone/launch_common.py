@@ -1,6 +1,4 @@
-"""Launch actions shared by drone_sim.launch.py and drone_competition.launch.py:
-the drone's description, its spawn in the start box and its sensor bridges.
-"""
+
 from pathlib import Path
 
 from ament_index_python.packages import get_package_share_directory
@@ -31,12 +29,13 @@ BRIDGE = [
 ]
 
 
-def drone_actions(xacro_args, x, y, z, yaw, ground_robot):
+def drone_actions(xacro_args, x, y, z, yaw, ground_robot, spawn_delay=9.0):
     """robot_state_publisher, (remove ground robot), spawn, bridge.
 
     xacro_args: list of substitutions/strings appended to the xacro command.
     ground_robot: launch substitution; 'false' removes the course's ground
     robot from the start box before the drone is spawned there.
+    spawn_delay: s after launch before the drone is spawned (default 9).
     """
     urdf = Path(get_package_share_directory('my_robot_pkg')) / 'urdf'
     description = ParameterValue(Command(
@@ -55,7 +54,7 @@ def drone_actions(xacro_args, x, y, z, yaw, ground_robot):
                         '--reqtype', 'gz.msgs.Entity', '--reptype',
                         'gz.msgs.Boolean', '--timeout', '5000', '--req',
                         'name: "my_robot", type: MODEL'], output='screen')]),
-        TimerAction(period=9.0, actions=[Node(
+        TimerAction(period=spawn_delay, actions=[Node(
             package='ros_gz_sim', executable='create', output='screen',
             arguments=['-topic', '/drone/robot_description', '-name', 'drone',
                        '-x', x, '-y', y, '-z', z, '-Y', yaw])]),
